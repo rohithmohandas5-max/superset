@@ -262,6 +262,10 @@ def _rollup_index(
     Reshaping a level costs a `fillna` and a `to_dict` over the whole frame, so
     it is done once per level rather than once per cell -- the difference
     between linear and quadratic on a large pivot.
+
+    Only the dimensions are filled, to match the labels `pivot_df` gives NULL
+    groups. A metric that is NULL stays missing: the placeholder is text, which
+    a numeric total column cannot hold.
     """
     cache: dict[tuple[str, ...], dict[tuple[str, ...], dict[str, Any]]] = {}
 
@@ -274,7 +278,9 @@ def _rollup_index(
                 if level is None
                 else {
                     tuple(str(record[dimension]) for dimension in dimensions): record
-                    for record in level.fillna("SUPERSET_PANDAS_NAN").to_dict("records")
+                    for record in level.fillna(
+                        dict.fromkeys(dimensions, "SUPERSET_PANDAS_NAN")
+                    ).to_dict("records")
                 }
             )
         return cache[cache_key]

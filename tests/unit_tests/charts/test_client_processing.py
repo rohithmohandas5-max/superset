@@ -2998,6 +2998,230 @@ def test_pivot_table_v2_keeps_a_null_rollup_blank():
     assert pd.isna(pivoted.loc[("US",), ("AVG(num)", "boy")])
 
 
+@pytest.mark.parametrize("layout", ["COLUMNS", "ROWS"])
+@pytest.mark.parametrize(
+    "blank",
+    [["row"], ["column"], ["grand"], ["row", "column", "grand"]],
+    ids=["row", "column", "grand", "all"],
+)
+def test_pivot_table_v2_actual_values_keeps_null_rollup_totals_blank(
+    blank: list[str], layout: str
+) -> None:
+    """A total the database returned as NULL is blank, whichever total it is.
+
+    The leaf cells hold values, so a leaf-derived total would be a number, and
+    the totals that are not NULL still show what the database computed.
+    """
+    df = grouping_sets_df()
+    is_total = {
+        "row": (df["nation"] == "UK") & df["gender"].isna(),
+        "column": df["nation"].isna() & df["gender"].notna(),
+        "grand": df["nation"].isna() & df["gender"].isna(),
+    }
+    for name in blank:
+        df.loc[is_total[name], "AVG(num)"] = None
+    source = df.copy()
+    form_data = {
+        "groupbyRows": ["nation"],
+        "groupbyColumns": ["gender"],
+        "metrics": ["AVG(num)"],
+        "metricsLayout": layout,
+        "rowTotals": True,
+        "colTotals": True,
+    }
+
+    pivoted = pivot_table_v2(df, form_data, apply_number_format=False)
+
+    total = total_label()
+    if layout == "ROWS":
+        cells = {
+            "row": pivoted.loc[("AVG(num)", "UK"), (total,)],
+            "column": pivoted.loc[(total, ""), ("boy",)],
+            "grand": pivoted.loc[(total, ""), (total,)],
+        }
+        other_row_total = pivoted.loc[("AVG(num)", "US"), (total,)]
+    else:
+        cells = {
+            "row": pivoted.loc[("UK",), (total, "")],
+            "column": pivoted.loc[(total,), ("AVG(num)", "boy")],
+            "grand": pivoted.loc[(total,), (total, "")],
+        }
+        other_row_total = pivoted.loc[("US",), (total, "")]
+    expected = {"row": 21, "column": 18, "grand": 19}
+    for name, cell in cells.items():
+        assert pd.isna(cell) if name in blank else cell == expected[name]
+    assert other_row_total == 11
+    # the caller's query result is not rewritten along the way
+    pd.testing.assert_frame_equal(df, source)
+
+
+def test_pivot_table_v2_null_rollup_is_not_a_missing_one() -> None:
+    """NULL blanks a total; an absent row or level leaves the leaf-derived one."""
+    form_data = {
+        "groupbyRows": ["nation"],
+        "groupbyColumns": ["gender"],
+        "metrics": ["AVG(num)"],
+        "rowTotals": True,
+    }
+    df = grouping_sets_df()
+    is_uk_total = (df["nation"] == "UK") & df["gender"].isna()
+    null_total = df.copy()
+    null_total.loc[is_uk_total, "AVG(num)"] = None
+    no_record = df[~is_uk_total]
+    no_level = df[df["gender"].notna()]
+
+    def row_totals(df: pd.DataFrame) -> list[float]:
+        pivoted = pivot_table_v2(df, form_data, apply_number_format=False)
+        return [pivoted.loc[(nation,), (total_label(), "")] for nation in ("US", "UK")]
+
+    assert row_totals(null_total) == [11, pytest.approx(float("nan"), nan_ok=True)]
+    assert row_totals(no_record) == [11, 20]
+    assert row_totals(no_level) == [10, 20]
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        ["US", "UK", None],
+        [2003, 2004, None],
+        [pd.Timestamp("2024-01-01"), pd.Timestamp("2024-02-01"), None],
+    ],
+    ids=["text", "numeric", "datetime"],
+)
+def test_pivot_table_v2_null_rollup_beside_a_null_dimension(groups: list[Any]) -> None:
+    """A NULL group still finds its own total, next to a total that is NULL."""
+    df = pd.DataFrame(
+        {
+            "group": pd.Series(groups * 2),
+            "gender": ["boy"] * 3 + [None] * 3,
+            "group__superset_grouping": 0,
+            "gender__superset_grouping": [0] * 3 + [1] * 3,
+            "AVG(num)": [10, 20, 30, 11, None, 33],
+        }
+    )
+    form_data = {
+        "groupbyRows": ["group"],
+        "groupbyColumns": ["gender"],
+        "metrics": ["AVG(num)"],
+        "rowTotals": True,
+    }
+
+    pivoted = pivot_table_v2(df, form_data, apply_number_format=False)
+
+    totals = dict(
+        zip(
+            pivoted[("AVG(num)", "boy")],
+            pivoted[(total_label(), "")],
+            strict=True,
+        )
+    )
+    # 33 is the NULL group's rollup; losing the match would leave the leaf's 30
+    assert totals == {
+        10: 11,
+        20: pytest.approx(float("nan"), nan_ok=True),
+        30: 33,
+    }
+
+
+def test_pivot_table_v2_null_rollup_of_one_metric_leaves_the_other() -> None:
+    """Only the metric that is NULL loses its total."""
+    df = grouping_sets_df().assign(**{"P95(num)": [100, 200, 180, 110, 210, 190]})
+    df.loc[(df["nation"] == "UK") & df["gender"].isna(), "AVG(num)"] = None
+    form_data = {
+        "groupbyRows": ["nation"],
+        "groupbyColumns": ["gender"],
+        "metrics": ["AVG(num)", "P95(num)"],
+        "rowTotals": True,
+        "colTotals": True,
+    }
+
+    pivoted = pivot_table_v2(df, form_data, apply_number_format=False)
+
+    assert pd.isna(pivoted.loc[("UK",), ("AVG(num)", "Subtotal")])
+    assert pivoted.loc[("US",), ("AVG(num)", "Subtotal")] == 11
+    assert pivoted.loc[("UK",), ("P95(num)", "Subtotal")] == 210
+    assert pivoted.loc[(total_label(),), ("AVG(num)", "boy")] == 18
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        # each row divides by its own total, and only UK's is NULL
+        ("percent_row", {"US": 10 / 11, "UK": None}),
+        # every cell divides by the grand total
+        ("percent_total", {"US": None, "UK": None}),
+    ],
+)
+def test_pivot_table_v2_percent_of_a_null_rollup_is_blank(
+    mode: str, expected: dict[str, float | None]
+) -> None:
+    """A NULL denominator blanks its cells and its total instead of failing."""
+    df = grouping_sets_df()
+    denominator = (
+        df["nation"].isna() if mode == "percent_total" else df["nation"] == "UK"
+    )
+    df.loc[denominator & df["gender"].isna(), "AVG(num)"] = None
+    form_data = {
+        "groupbyRows": ["nation"],
+        "groupbyColumns": ["gender"],
+        "metrics": ["AVG(num)"],
+        "showValuesAs": mode,
+        "rowTotals": True,
+        "colTotals": True,
+    }
+
+    pivoted = pivot_table_v2(df, form_data, apply_number_format=False)
+
+    for nation, value in expected.items():
+        cell = pivoted.loc[(nation,), ("AVG(num)", "boy")]
+        assert pd.isna(cell) if value is None else cell == pytest.approx(value)
+    assert pd.isna(pivoted.loc[("UK",), (total_label(), "")])
+
+
+@pytest.mark.parametrize("us_average", [15.0, None], ids=["some", "all"])
+@pytest.mark.parametrize(
+    "result_format",
+    [ChartDataResultFormat.JSON, ChartDataResultFormat.XLSX, ChartDataResultFormat.CSV],
+)
+def test_apply_client_processing_pivot_exports_a_null_rollup_total(
+    result_format: ChartDataResultFormat, us_average: float | None
+) -> None:
+    """Exports and reports keep working when a group's metric is entirely NULL."""
+    source = pd.DataFrame(
+        {
+            "region": ["US", "UK"],
+            "region__superset_grouping": [0, 0],
+            "AVG(num)": pd.Series([us_average, None], dtype=float),
+        }
+    )
+    data: list[dict[str, Any]] | bytes | str
+    if result_format == ChartDataResultFormat.JSON:
+        data = source.to_dict("records")
+    elif result_format == ChartDataResultFormat.XLSX:
+        data = excel.df_to_excel(source, index=False)
+    else:
+        data = source.to_csv(index=False)
+    result = {"queries": [{"result_format": result_format, "data": data}]}
+    form_data = {
+        "viz_type": "pivot_table_v2",
+        "groupbyRows": ["region"],
+        "metrics": ["AVG(num)"],
+        "rowTotals": True,
+    }
+
+    query = apply_client_processing(result, form_data)["queries"][0]
+
+    if result_format == ChartDataResultFormat.JSON:
+        output = pd.DataFrame(query["data"])
+    elif result_format == ChartDataResultFormat.XLSX:
+        output = pd.read_excel(BytesIO(query["data"]), index_col=0)
+    else:
+        output = pd.read_csv(StringIO(query["data"]), index_col=0)
+    totals = pd.to_numeric(output[total_label()])
+    assert pd.isna(totals["UK"])
+    assert pd.isna(totals["US"]) if us_average is None else totals["US"] == us_average
+
+
 def test_pivot_table_v2_rollup_totals_divide_by_themselves():
     """A whole-axis total takes its value from the same level as its denominator."""
     form_data = {
